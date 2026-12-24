@@ -31,15 +31,30 @@ def install_signal_handlers() -> threading.Event:
     """
     stop = threading.Event()
 
-    def request_shutdown(signum, frame):
-        logging.info({"event_type": "shutdown_requested", "signal": signal.Signals(signum).name})
-        stop.set()
+    # Python runs signal handlers in the main thread, in between whatever else it's doing. It may be
+    # writing a log entry or holding the lock in `stop`, so logging or setting `stop` in a handler could fail or
+    # deadlock. If it's just about to wait, the handler may not run until it's finished waiting.
+    # So we have the signal number written to a pipe as soon as it arrives, and act on it in another thread.
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    signal.set_wakeup_fd(write_fd)
+
+    def wait_for_signal():
+        signum = os.read(read_fd, 1)[0]
+        try:
+            logging.info({"event_type": "shutdown_requested", "signal": signal.Signals(signum).name})
+        finally:
+            stop.set()
+
+    threading.Thread(target=wait_for_signal, daemon=True).start()
+
+    def restore_default_handlers(signum, frame):
         # Raises KeyboardInterrupt
         signal.signal(signal.SIGINT, signal.default_int_handler)
         signal.signal(signal.SIGTERM, signal.default_int_handler)
 
-    signal.signal(signal.SIGINT, request_shutdown)
-    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, restore_default_handlers)
+    signal.signal(signal.SIGTERM, restore_default_handlers)
 
     return stop
 
