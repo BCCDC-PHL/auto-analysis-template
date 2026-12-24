@@ -154,7 +154,18 @@ For the service to run while the user isn't logged in, lingering must be enabled
 
 8. Edit the codebase to suit the needs of your project.
 
-That's up to you!
+The places you're most likely to need to change are:
+
+| What | Where |
+|---|---|
+| Config settings | `Config` in `model.py`. Fields without a default are required, and keys with no field are ignored |
+| Which sequencing runs are recognized | `InstrumentType` in `model.py`, and `RUN_ID_REGEX_BY_INSTRUMENT_TYPE` in `instrument.py` |
+| When a run is ready to analyze | `find_fastq_dirs` in `core.py` |
+| Parameters for each pipeline | `pre_analysis.py` |
+| What to do after each pipeline completes | `post_analysis.py` |
+| Notification emails | `_collect_email_data` in `notification.py`, and `templates/` |
+
+Use `run.instrument_type` or `run.platform` for anything that depends on how a run was sequenced.
 
 9. Run the tests
 

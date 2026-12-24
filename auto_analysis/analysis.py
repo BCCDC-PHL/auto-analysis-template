@@ -10,6 +10,8 @@ import threading
 
 from typing import Optional
 
+from auto_analysis.model import Config, Pipeline, Run
+
 # Files written to a pipeline's output dir, to keep track of its status.
 IN_PROGRESS_FILENAME = 'analysis_in_progress.json'
 COMPLETE_FILENAME = 'analysis_complete.json'
@@ -22,44 +24,44 @@ PIPELINE_STOP_TIMEOUT_SECONDS = 120
 POLL_INTERVAL_SECONDS = 1
 
 
-def build_pipeline_command(config, pipeline):
+def build_pipeline_command(config: Config, pipeline: Pipeline) -> list:
     """
     Builds the pipeline command to be executed.
 
-    :param config: The config dictionary
-    :type config: dict
-    :param pipeline: The pipeline dictionary
-    :type pipeline: dict
-    :return: The pipeline command to be executed, as a list of strings
+    :param config: Application config.
+    :type config: Config
+    :param pipeline: The pipeline
+    :type pipeline: Pipeline
+    :return: The pipeline command to be executed
     :rtype: list
     """
 
     pipeline_command = [
         'nextflow',
-        '-log', pipeline['parameters']['log_path'],
+        '-log', pipeline.parameters['log_path'],
         'run',
-        pipeline['name'],
-        '-r', pipeline['version'],
+        pipeline.name,
+        '-r', pipeline.version,
         '-profile', 'conda',
-        '--cache', config['conda_cache_dir'],
-        '-work-dir', pipeline['parameters']['work_dir'],
-        '-with-report', pipeline['parameters']['report_path'],
-        '-with-trace', pipeline['parameters']['trace_path'],
-        '-with-timeline', pipeline['parameters']['timeline_path'],
+        '--cache', config.conda_cache_dir,
+        '-work-dir', pipeline.parameters['work_dir'],
+        '-with-report', pipeline.parameters['report_path'],
+        '-with-trace', pipeline.parameters['trace_path'],
+        '-with-timeline', pipeline.parameters['timeline_path'],
     ]
-    pipeline['parameters'].pop('log_path', None)
-    work_dir = pipeline['parameters'].pop('work_dir', None)
-    pipeline['parameters'].pop('report_path', None)
-    pipeline['parameters'].pop('trace_path', None)
-    pipeline['parameters'].pop('timeline_path', None)
+    pipeline.parameters.pop('log_path', None)
+    work_dir = pipeline.parameters.pop('work_dir', None)
+    pipeline.parameters.pop('report_path', None)
+    pipeline.parameters.pop('trace_path', None)
+    pipeline.parameters.pop('timeline_path', None)
 
-    for flag, value in pipeline['parameters'].items():
+    for flag, value in pipeline.parameters.items():
         if value is None:
             pipeline_command += ['--' + flag]
         else:
             pipeline_command += ['--' + flag, value]
 
-    pipeline['parameters']['work_dir'] = work_dir
+    pipeline.parameters['work_dir'] = work_dir
     
     return pipeline_command
 
@@ -169,7 +171,7 @@ def _run_command(command: list[str], cwd: str, output_path: str, stop: threading
     return process.returncode
 
 
-def run_pipeline(config, pipeline, run, stop: threading.Event) -> str:
+def run_pipeline(config: Config, pipeline: Pipeline, run: Run, stop: threading.Event) -> str:
     """
     Run a pipeline. Its output directory must not exist yet.
 
@@ -181,21 +183,21 @@ def run_pipeline(config, pipeline, run, stop: threading.Event) -> str:
     - If it can't be started at all (eg. nextflow isn't installed), the directories are deleted and
       an exception is raised, so that it's tried again on the next scan.
 
-    :param config: The config dictionary
-    :type config: dict
-    :param pipeline: The pipeline dictionary
-    :type pipeline: dict
-    :param run: The run dictionary
-    :type run: dict
+    :param config: Application config.
+    :type config: Config
+    :param pipeline: The pipeline
+    :type pipeline: Pipeline
+    :param run: The sequencing run
+    :type run: Run
     :param stop: Event that is set when a shutdown has been requested.
     :type stop: threading.Event
     :return: One of: 'complete', 'failed', 'interrupted'
     :rtype: str
     """
-    sequencing_run_id = run['sequencing_run_id']
+    sequencing_run_id = run.sequencing_run_id
     pipeline_command = list(map(str, build_pipeline_command(config, pipeline)))
-    outdir = pipeline['parameters']['outdir']
-    work_dir = pipeline['parameters']['work_dir']
+    outdir = str(pipeline.parameters['outdir'])
+    work_dir = str(pipeline.parameters['work_dir'])
     # Nextflow writes a description of what went wrong here, if it fails.
     nextflow_output_path = os.path.join(work_dir, 'nextflow_output.txt')
     in_progress_path = os.path.join(outdir, IN_PROGRESS_FILENAME)

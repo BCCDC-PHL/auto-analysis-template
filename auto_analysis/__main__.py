@@ -3,7 +3,6 @@
 import argparse
 import datetime
 import logging
-import math
 import os
 import signal
 import sys
@@ -12,9 +11,7 @@ import threading
 import auto_analysis.config
 import auto_analysis.core as core
 from auto_analysis.jsonl_logging import configure_logging
-
-DEFAULT_SCAN_INTERVAL_SECONDS = 3600.0
-MAX_SCAN_INTERVAL_SECONDS = 365 * 24 * 3600.0
+from auto_analysis.model import Config
 
 LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
 
@@ -47,7 +44,7 @@ def install_signal_handlers() -> threading.Event:
     return stop
 
 
-def reload_config(config_path: str, previous: dict[str, object]) -> dict[str, object]:
+def reload_config(config_path: str, previous: Config) -> Config:
     """
     Reload the config file. If it can't be loaded, log an error and keep using
     the last valid config.
@@ -55,9 +52,9 @@ def reload_config(config_path: str, previous: dict[str, object]) -> dict[str, ob
     :param config_path: Path to the config file.
     :type config_path: str
     :param previous: The last config that was loaded successfully.
-    :type previous: dict[str, object]
+    :type previous: Config
     :return: The newly-loaded config, or `previous` if loading failed.
-    :rtype: dict[str, object]
+    :rtype: Config
     """
     try:
         config = auto_analysis.config.load_config(config_path)
@@ -70,36 +67,7 @@ def reload_config(config_path: str, previous: dict[str, object]) -> dict[str, ob
     return config
 
 
-def get_scan_interval_seconds(config: dict[str, object]) -> float:
-    """
-    Get the scan interval from the config, falling back to the default if it is
-    missing or invalid (not a number, not positive, or too long to wait for).
-
-    :param config: Application config.
-    :type config: dict[str, object]
-    :return: Number of seconds to wait between scans.
-    :rtype: float
-    """
-    configured_interval = config.get('scan_interval_seconds', DEFAULT_SCAN_INTERVAL_SECONDS)
-    try:
-        scan_interval_seconds = float(configured_interval)
-    except (TypeError, ValueError, OverflowError):
-        scan_interval_seconds = math.nan
-
-    # Comparisons with NaN are always false.
-    if 0 < scan_interval_seconds <= MAX_SCAN_INTERVAL_SECONDS:
-        return scan_interval_seconds
-
-    logging.warning({
-        "event_type": "invalid_scan_interval",
-        "scan_interval_seconds": str(configured_interval),
-        "default_scan_interval_seconds": DEFAULT_SCAN_INTERVAL_SECONDS,
-    })
-
-    return DEFAULT_SCAN_INTERVAL_SECONDS
-
-
-def run_scan(config_path: str, config: dict[str, object], stop: threading.Event) -> dict[str, object]:
+def run_scan(config_path: str, config: Config, stop: threading.Event) -> Config:
     """
     Run one complete scan: analyze each run that is ready.
 
@@ -109,11 +77,11 @@ def run_scan(config_path: str, config: dict[str, object], stop: threading.Event)
     :param config_path: Path to the config file, reloaded before each run.
     :type config_path: str
     :param config: Application config.
-    :type config: dict[str, object]
+    :type config: Config
     :param stop: Event that is set when a shutdown has been requested.
     :type stop: threading.Event
     :return: The most recently loaded config.
-    :rtype: dict[str, object]
+    :rtype: Config
     """
     scan_start_timestamp = datetime.datetime.now()
 
@@ -131,7 +99,7 @@ def run_scan(config_path: str, config: dict[str, object], stop: threading.Event)
         except Exception:
             logging.exception({
                 "event_type": "analyze_run_failed",
-                "sequencing_run_id": run['sequencing_run_id'],
+                "sequencing_run_id": run.sequencing_run_id,
             })
 
     if stop.is_set():
@@ -181,7 +149,7 @@ def main() -> int:
                 return 1 if scan_failed else 0
 
             # Returns early (True) if a shutdown is requested while we're waiting.
-            if stop.wait(get_scan_interval_seconds(config)):
+            if stop.wait(config.scan_interval_seconds):
                 break
             config = reload_config(args.config, config)
     except KeyboardInterrupt:
