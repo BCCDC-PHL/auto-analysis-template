@@ -21,9 +21,9 @@ def install_signal_handlers() -> threading.Event:
     Request a graceful shutdown on SIGINT (Ctrl-C) or SIGTERM.
 
     The first signal sets the returned event. It's checked between
-    runs, and while sleeping between scans. If a pipeline is running, it's stopped and
-    its partial outputs are removed, so that the run is analyzed from the beginning
-    after a restart (see `analysis.run_pipeline`). A second signal stops the process
+    analyses, and while sleeping between scans. If a pipeline is running, it's stopped and
+    its partial outputs are removed, so that the analysis is started again
+    after a restart (see `analysis.run_analysis`). A second signal stops the process
     immediately, without waiting for the pipeline to stop cleanly.
 
     :return: Event that is set when a shutdown has been requested.
@@ -69,12 +69,12 @@ def reload_config(config_path: str, previous: Config) -> Config:
 
 def run_scan(config_path: str, config: Config, stop: threading.Event) -> Config:
     """
-    Run one complete scan: analyze each run that is ready.
+    Run one complete scan: analyze each sequencing run that is ready.
 
-    A failure while analyzing one run is logged and the scan moves on to the next
-    run. Any other failure propagates to the caller and ends this scan.
+    A failure while analyzing one sequencing run is logged and the scan moves on to
+    the next one. Any other failure propagates to the caller and ends this scan.
 
-    :param config_path: Path to the config file, reloaded before each run.
+    :param config_path: Path to the config file, reloaded before each sequencing run.
     :type config_path: str
     :param config: Application config.
     :type config: Config
@@ -85,21 +85,21 @@ def run_scan(config_path: str, config: Config, stop: threading.Event) -> Config:
     """
     scan_start_timestamp = datetime.datetime.now()
 
-    for run in core.scan(config):
+    for sequencing_run in core.scan(config):
         # core.scan yields None for directories that it skips.
-        if run is None:
+        if sequencing_run is None:
             continue
         if stop.is_set():
             break
-        # Reload before each run so that changes to the config take effect without
+        # Reload before each sequencing run so that changes to the config take effect without
         # waiting for the next scan, which could be hours away.
         config = reload_config(config_path, config)
         try:
-            core.analyze_run(config, run, stop)
+            core.analyze_sequencing_run(config, sequencing_run, stop)
         except Exception:
             logging.exception({
-                "event_type": "analyze_run_failed",
-                "sequencing_run_id": run.sequencing_run_id,
+                "event_type": "analyze_sequencing_run_failed",
+                "sequencing_run_id": sequencing_run.sequencing_run_id,
             })
 
     if stop.is_set():

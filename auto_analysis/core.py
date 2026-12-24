@@ -1,4 +1,3 @@
-import copy
 import glob
 import logging
 import os
@@ -6,36 +5,35 @@ import threading
 
 from typing import Iterator, Optional
 
-import auto_analysis.pre_analysis as pre_analysis
-import auto_analysis.analysis as analysis
-import auto_analysis.post_analysis as post_analysis
-
-from auto_analysis.instrument import determine_instrument_type, run_id_sort_key
-from auto_analysis.model import Config, Run
+from auto_analysis.analysis import clean_up_interrupted_analysis, get_analysis_status, run_analysis
+from auto_analysis.instrument import determine_instrument_type, sequencing_run_id_sort_key
+from auto_analysis.model import AnalysisStatus, Config, SequencingRun
 from auto_analysis.notification import send_notification_email
+from auto_analysis.post_analysis import post_analysis
+from auto_analysis.pre_analysis import check_analysis_dependencies_complete, prepare_analysis
 
 
-def find_fastq_dirs(config: Config, check_symlinks_complete: bool=True) -> Iterator[Optional[Run]]:
+def find_sequencing_runs(config: Config, check_symlinks_complete: bool=True) -> Iterator[Optional[SequencingRun]]:
     """
-    Find all directories in the fastq_by_run_dir that match the expected format for a sequencing run directory.
+    Find all sequencing runs in the fastq_by_run_dir.
 
     :param config: Application config.
     :type config: Config
-    :param check_symlinks_complete: Whether or not to check for the presence of a `symlinks_complete.json` file in each run directory.
+    :param check_symlinks_complete: Whether or not to check for the presence of a `symlinks_complete.json` file in each directory.
     :type check_symlinks_complete: bool
     :return: A sequencing run to analyze, or None
-    :rtype: Iterator[Optional[Run]]
+    :rtype: Iterator[Optional[SequencingRun]]
     """
     with os.scandir(config.fastq_by_run_dir) as entries:
-        subdirs = sorted(entries, key=lambda entry: run_id_sort_key(entry.name), reverse=config.analyze_runs_in_reverse_order)
+        subdirs = sorted(entries, key=lambda entry: sequencing_run_id_sort_key(entry.name), reverse=config.analyze_runs_in_reverse_order)
 
     for subdir in subdirs:
-        run_id = subdir.name
-        run_fastq_directory = config.fastq_by_run_dir / run_id
-        instrument_type = determine_instrument_type(run_id)
+        sequencing_run_id = subdir.name
+        fastq_directory = config.fastq_by_run_dir / sequencing_run_id
+        instrument_type = determine_instrument_type(sequencing_run_id)
 
         if check_symlinks_complete:
-            ready_to_analyze = (run_fastq_directory / 'symlinks_complete.json').exists()
+            ready_to_analyze = (fastq_directory / 'symlinks_complete.json').exists()
         else:
             ready_to_analyze = True
 
@@ -48,35 +46,34 @@ def find_fastq_dirs(config: Config, check_symlinks_complete: bool=True) -> Itera
         if all(conditions_checked.values()):
             logging.info({
                 "event_type": "fastq_directory_found",
-                "sequencing_run_id": run_id,
-                "fastq_directory_path": run_fastq_directory,
+                "sequencing_run_id": sequencing_run_id,
+                "fastq_directory_path": fastq_directory,
             })
-            yield Run(
-                sequencing_run_id=run_id,
-                fastq_directory=run_fastq_directory,
+            yield SequencingRun(
+                sequencing_run_id=sequencing_run_id,
+                fastq_directory=fastq_directory,
                 instrument_type=instrument_type,
             )
         else:
             logging.debug({
                 "event_type": "directory_skipped",
-                "fastq_directory": run_fastq_directory,
+                "fastq_directory": fastq_directory,
                 "conditions_checked": conditions_checked,
             })
             yield None
 
 
-def scan(config: Config) -> Iterator[Optional[Run]]:
+def scan(config: Config) -> Iterator[Optional[SequencingRun]]:
     """
     Find all sequencing runs that are ready to be analyzed.
 
     :param config: Application config.
     :type config: Config
     :return: A sequencing run to analyze, or None
-    :rtype: Iterator[Optional[Run]]
+    :rtype: Iterator[Optional[SequencingRun]]
     """
     logging.info({"event_type": "scan_start"})
-    for symlinks_dir in find_fastq_dirs(config):    
-        yield symlinks_dir
+    yield from find_sequencing_runs(config)
 
 
 def get_library_fastq_paths(fastq_input_dir: str):
@@ -107,13 +104,10 @@ def get_library_fastq_paths(fastq_input_dir: str):
     return fastq_paths_by_library_id
 
 
-def analyze_run(config: Config, run: Run, stop: threading.Event) -> None:
+def analyze_sequencing_run(config: Config, sequencing_run: SequencingRun, stop: threading.Event) -> None:
     """
-    Initiate an analysis on one directory of fastq files. We assume that the directory of fastq files is named using
-    a sequencing run ID.
-
-    Runs each pipeline that is defined in the config, with parameters configured for the run to be analyzed. Skips any
-    analyses that have already been completed, or have failed. If an analysis was interrupted, it's started again.
+    Analyze a sequencing run with each pipeline that is defined in the config. Skips any analyses that have already
+    been completed, or have failed. If an analysis was interrupted, it's started again.
 
     Some pipelines may specify that they depend on the outputs of another through their 'dependencies' config.
     For those pipelines, we confirm that all of the upstream analyses that we depend on are complete, or
@@ -121,62 +115,58 @@ def analyze_run(config: Config, run: Run, stop: threading.Event) -> None:
 
     :param config: Application config.
     :type config: Config
-    :param run: The sequencing run to be analyzed.
-    :type run: Run
+    :param sequencing_run: The sequencing run to be analyzed.
+    :type sequencing_run: SequencingRun
     :param stop: Event that is set when a shutdown has been requested.
     :type stop: threading.Event
     :return: None
-    :rtype: NoneType
+    :rtype: None
     """
-    sequencing_run_id = run.sequencing_run_id
-    any_pipeline_completed = False
+    sequencing_run_id = sequencing_run.sequencing_run_id
+    any_analysis_completed = False
 
-    for pipeline_config in config.pipelines:
+    for pipeline in config.pipelines:
         if stop.is_set():
             return
 
-        pipeline_name = pipeline_config.name
-        # The parameters are modified while preparing and running the pipeline.
-        pipeline = pre_analysis.prepare_analysis(config, copy.deepcopy(pipeline_config), run)
-        if not pipeline:
-            logging.error({"event_type": "prepare_analysis_failed", "sequencing_run_id": sequencing_run_id, "pipeline_name": pipeline_name})
+        analysis = prepare_analysis(config, sequencing_run, pipeline)
+        if not analysis:
+            logging.error({"event_type": "prepare_analysis_failed", "sequencing_run_id": sequencing_run_id, "pipeline_name": pipeline.name})
             return
-        logging.debug({"event_type": "prepare_analysis_complete", "sequencing_run_id": sequencing_run_id, "pipeline_name": pipeline_name})
+        logging.debug({"event_type": "prepare_analysis_complete", "sequencing_run_id": sequencing_run_id, "pipeline_name": pipeline.name})
 
-        outdir = pipeline.parameters['outdir']
-        analysis_status = analysis.get_analysis_status(outdir)
-        if analysis_status == 'complete':
-            logging.debug({"event_type": "analysis_already_complete", "sequencing_run_id": sequencing_run_id, "pipeline_name": pipeline_name})
+        status = get_analysis_status(analysis)
+        if status == AnalysisStatus.complete:
+            logging.debug({"event_type": "analysis_already_complete", "sequencing_run_id": sequencing_run_id, "pipeline_name": pipeline.name})
             continue
-        if analysis_status == 'interrupted':
-            analysis.clean_up_interrupted_analysis(outdir)
-            analysis_status = 'not_started'
+        if status == AnalysisStatus.interrupted:
+            clean_up_interrupted_analysis(analysis)
+            status = AnalysisStatus.not_started
 
         conditions_checked = {
-            'pipeline_dependencies_met': pre_analysis.check_analysis_dependencies_complete(config, pipeline, run),
-            'analysis_not_already_started': analysis_status == 'not_started',
+            'pipeline_dependencies_met': check_analysis_dependencies_complete(config, analysis),
+            'analysis_not_already_started': status == AnalysisStatus.not_started,
         }
         if not all(conditions_checked.values()):
             logging.warning({
                 "event_type": "analysis_skipped",
-                "pipeline_name": pipeline_name,
+                "pipeline_name": pipeline.name,
                 "pipeline_version": pipeline.version,
                 "pipeline_dependencies": [dependency.pipeline_name for dependency in pipeline.dependencies],
                 "sequencing_run_id": sequencing_run_id,
                 "conditions_checked": conditions_checked,
-                "analysis_status": analysis_status,
-                "analysis_output_dir": outdir,
+                "analysis_status": status,
+                "analysis_output_dir": analysis.outdir,
             })
             continue
 
-        if analysis.run_pipeline(config, pipeline, run, stop) == 'complete':
-            any_pipeline_completed = True
-            post_analysis.post_analysis(config, pipeline, run)
+        if run_analysis(config, analysis, stop) == AnalysisStatus.complete:
+            any_analysis_completed = True
+            post_analysis(config, analysis)
 
-    if any_pipeline_completed and config.notification.get('send_notification_emails', False):
-        run_analysis_outdir = config.analysis_output_dir / sequencing_run_id
+    if any_analysis_completed and config.notification.get('send_notification_emails', False):
         try:
-            send_notification_email(run_analysis_outdir, config.notification)
+            send_notification_email(config.analysis_output_dir / sequencing_run_id, config.notification)
         except Exception:
-            # The analysis itself is fine, so carry on.
+            # The analyses themselves are fine, so carry on.
             logging.exception({"event_type": "send_notification_email_failed", "sequencing_run_id": sequencing_run_id})

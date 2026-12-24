@@ -55,11 +55,11 @@ class PipelineDependency:
 @dataclass
 class Pipeline:
     """
-    A pipeline to run on each sequencing run.
+    A pipeline to analyze sequencing runs with, as defined in the config. Not modified by analyses.
 
     `name` is the pipeline's GitHub repository (eg. 'BCCDC-PHL/routine-assembly').
-    `parameters` are passed to the pipeline as command-line flags. A parameter with no value is
-    passed as a flag on its own. More are added by `pre_analysis.prepare_analysis`.
+    `parameters` are the ones that are the same for every sequencing run. They're the starting point
+    for the parameters of each `Analysis`.
     """
     name: str
     version: str
@@ -125,15 +125,66 @@ class Config:
 
 
 @dataclass
-class Run:
+class SequencingRun:
     """
     A sequencing run that is ready to be analyzed.
     """
     sequencing_run_id: str
     fastq_directory: Path
     instrument_type: InstrumentType
-    analysis_parameters: dict[str, object] = field(default_factory=dict)
 
     @property
     def platform(self) -> SequencingPlatform:
         return self.instrument_type.platform
+
+
+class AnalysisStatus(StrEnum):
+    """
+    Status of an analysis, determined from the files in its output directory.
+    """
+    # There is no output directory.
+    not_started = "not_started"
+    # It's being run by another process, or was started on another host.
+    in_progress = "in_progress"
+    # It completed successfully.
+    complete = "complete"
+    # It failed. The output directory must be deleted for it to be tried again.
+    failed = "failed"
+    # It was started by this service, which was then stopped (eg. by a power failure).
+    interrupted = "interrupted"
+    # There is an output directory, but no record of its status.
+    unknown = "unknown"
+
+
+@dataclass
+class Analysis:
+    """
+    One pipeline, applied to one sequencing run.
+
+    `parameters` are passed to the pipeline as command-line flags. A parameter with no value is
+    passed as a flag on its own.
+    """
+    sequencing_run: SequencingRun
+    pipeline: Pipeline
+    outdir: Path
+    work_dir: Path
+    parameters: dict[str, object] = field(default_factory=dict)
+
+    def _nextflow_file(self, suffix: str) -> Path:
+        return self.outdir / f"{self.sequencing_run.sequencing_run_id}_{self.pipeline.short_name}_{suffix}"
+
+    @property
+    def report_path(self) -> Path:
+        return self._nextflow_file('report.html')
+
+    @property
+    def trace_path(self) -> Path:
+        return self._nextflow_file('trace.tsv')
+
+    @property
+    def timeline_path(self) -> Path:
+        return self._nextflow_file('timeline.html')
+
+    @property
+    def log_path(self) -> Path:
+        return self._nextflow_file('nextflow.log')

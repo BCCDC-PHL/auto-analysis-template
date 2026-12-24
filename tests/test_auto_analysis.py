@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 
+from pathlib import Path
 from unittest import mock
 
 import auto_analysis.__main__ as main
@@ -19,7 +20,8 @@ import auto_analysis.core as core
 import auto_analysis.fastq as fastq
 
 from auto_analysis.instrument import determine_instrument_type
-from auto_analysis.model import Config, InstrumentType, Pipeline, Run
+from auto_analysis.model import Analysis, AnalysisStatus, Config, InstrumentType, SequencingRun
+from auto_analysis.pre_analysis import prepare_analysis
 
 RUN_1 = '240101_M00123_0001_000000000-ABCDE'
 RUN_2 = '240102_M00123_0002_000000000-ABCDE'
@@ -101,6 +103,9 @@ class AutoAnalysisTestCase(unittest.TestCase):
     def outdir(self, run_id=RUN_1, pipeline='pipeline-1'):
         return os.path.join(self.config['analysis_output_dir'], run_id, f'{pipeline}-v0.1-output')
 
+    def assert_complete(self, *args, **kwargs):
+        self.assertTrue(os.path.exists(os.path.join(self.outdir(*args, **kwargs), 'analysis_complete.json')))
+
     def work_dirs(self):
         try:
             return os.listdir(self.config['analysis_work_dir'])
@@ -115,7 +120,7 @@ class AutoAnalysisTestCase(unittest.TestCase):
             return json.load(f)
 
 
-class TestAnalyzeRun(AutoAnalysisTestCase):
+class TestAnalyzeSequencingRun(AutoAnalysisTestCase):
     def test_successful_pipeline(self):
         self.add_run(RUN_1)
         self.scan()
@@ -143,23 +148,23 @@ class TestAnalyzeRun(AutoAnalysisTestCase):
         os.rmdir(self.outdir())
         self.scan()
         self.assertEqual(3, self.num_calls())
-        self.assertEqual('complete', analysis.get_analysis_status(self.outdir()))
+        self.assert_complete()
         # The failed analysis's work directory isn't mistaken for the new one's.
         self.assertTrue(os.path.exists(failed['work_dir']))
 
     def test_existing_directories_are_not_deleted(self):
-        run = Run(RUN_1, self.dir, InstrumentType.miseq)
         config = Config.from_dict(self.config)
         for existing in ['work', 'out']:
             with self.subTest(existing=existing):
                 path = self.write(f'{existing}-dir/keep.txt', '')
-                pipeline = Pipeline(**self.pipeline('pipeline-1'))
-                for key, name in [('work_dir', 'work'), ('outdir', 'out')]:
-                    pipeline.parameters[key] = os.path.join(self.dir, name + '-dir' if name == existing else 'new-' + name)
-                for key in ['log_path', 'report_path', 'trace_path', 'timeline_path']:
-                    pipeline.parameters[key] = 'x'
+                a = Analysis(
+                    sequencing_run=SequencingRun(RUN_1, config.fastq_by_run_dir / RUN_1, InstrumentType.miseq),
+                    pipeline=config.pipelines[0],
+                    outdir=Path(self.dir, 'out-dir' if existing == 'out' else 'new-out'),
+                    work_dir=Path(self.dir, 'work-dir' if existing == 'work' else 'new-work'),
+                )
                 with self.assertRaises(FileExistsError):
-                    analysis.run_pipeline(config, pipeline, run, threading.Event())
+                    analysis.run_analysis(config, a, threading.Event())
                 self.assertTrue(os.path.exists(path))
         self.assertEqual(0, self.num_calls())
 
@@ -171,7 +176,7 @@ class TestAnalyzeRun(AutoAnalysisTestCase):
         self.assertFalse(os.path.exists(self.outdir()))
         os.chmod(nextflow, 0o755)
         self.scan()
-        self.assertEqual('complete', analysis.get_analysis_status(self.outdir()))
+        self.assert_complete()
 
     def test_dependencies(self):
         dependency = {'pipeline_name': 'BCCDC-PHL/pipeline-1', 'pipeline_version': 'v0.1.0'}
@@ -187,21 +192,21 @@ class TestAnalyzeRun(AutoAnalysisTestCase):
         os.rmdir(self.outdir())
         self.nextflow('exit 0')
         self.scan()
-        self.assertEqual('complete', analysis.get_analysis_status(self.outdir(pipeline='pipeline-2')))
+        self.assert_complete(pipeline='pipeline-2')
 
-    def test_failure_in_one_run_does_not_stop_the_scan(self):
+    def test_failure_for_one_sequencing_run_does_not_stop_the_scan(self):
         self.add_run(RUN_1)
         self.add_run(RUN_2)
-        analyze_run = core.analyze_run
+        analyze_sequencing_run = core.analyze_sequencing_run
 
-        def fail_first(config, run, stop):
-            if run.sequencing_run_id == RUN_1:
+        def fail_first(config, sequencing_run, stop):
+            if sequencing_run.sequencing_run_id == RUN_1:
                 raise ValueError
-            analyze_run(config, run, stop)
+            analyze_sequencing_run(config, sequencing_run, stop)
 
-        with mock.patch.object(core, 'analyze_run', fail_first):
+        with mock.patch.object(core, 'analyze_sequencing_run', fail_first):
             self.scan()
-        self.assertEqual('complete', analysis.get_analysis_status(self.outdir(RUN_2)))
+        self.assert_complete(RUN_2)
 
 
 class TestNotification(AutoAnalysisTestCase):
@@ -223,6 +228,24 @@ class TestNotification(AutoAnalysisTestCase):
         self.nextflow('exit 1')
         self.scan()
         self.send_notification_email.assert_not_called()
+
+
+class TestPrepareAnalysis(AutoAnalysisTestCase):
+    def test_pipeline_is_not_modified(self):
+        self.config['pipelines'][0]['parameters'] = {'min_depth': 10, 'outdir': None}
+        config = Config.from_dict(self.config)
+        pipeline = config.pipelines[0]
+        for sequencing_run_id in [RUN_1, RUN_2]:
+            sequencing_run = SequencingRun(sequencing_run_id, config.fastq_by_run_dir / sequencing_run_id, InstrumentType.miseq)
+            a = prepare_analysis(config, sequencing_run, pipeline)
+            self.assertEqual(AnalysisStatus.not_started, analysis.get_analysis_status(a))
+            self.assertEqual({
+                'min_depth': 10,
+                'outdir': Path(self.outdir(sequencing_run_id)),
+                'fastq_input': sequencing_run.fastq_directory,
+                'prefix': sequencing_run_id,
+            }, a.parameters)
+        self.assertEqual({'min_depth': 10, 'outdir': None}, pipeline.parameters)
 
 
 class TestInterruptedAnalysis(AutoAnalysisTestCase):
@@ -296,7 +319,7 @@ class TestService(AutoAnalysisTestCase):
 
         self.nextflow('exit 0')
         self.scan()
-        self.assertEqual('complete', analysis.get_analysis_status(self.outdir(RUN_1)))
+        self.assert_complete(RUN_1)
 
     def test_second_signal_kills_the_pipeline(self):
         self.add_run(RUN_1)
@@ -383,7 +406,7 @@ class TestInstrument(AutoAnalysisTestCase):
         run_ids = [run_id for run_id, _, _ in self.RUNS]
         for reverse in [False, True]:
             config = Config.from_dict({**self.config, 'analyze_runs_in_reverse_order': reverse})
-            found = [run.sequencing_run_id for run in core.scan(config) if run is not None]
+            found = [sequencing_run.sequencing_run_id for sequencing_run in core.scan(config) if sequencing_run is not None]
             self.assertEqual(run_ids[::-1] if reverse else run_ids, found)
 
 

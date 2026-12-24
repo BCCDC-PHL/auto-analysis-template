@@ -10,7 +10,7 @@ import threading
 
 from typing import Optional
 
-from auto_analysis.model import Config, Pipeline, Run
+from auto_analysis.model import Analysis, AnalysisStatus, Config
 
 # Files written to a pipeline's output dir, to keep track of its status.
 IN_PROGRESS_FILENAME = 'analysis_in_progress.json'
@@ -24,46 +24,38 @@ PIPELINE_STOP_TIMEOUT_SECONDS = 120
 POLL_INTERVAL_SECONDS = 1
 
 
-def build_pipeline_command(config: Config, pipeline: Pipeline) -> list:
+def build_pipeline_command(config: Config, analysis: Analysis) -> list[str]:
     """
     Builds the pipeline command to be executed.
 
     :param config: Application config.
     :type config: Config
-    :param pipeline: The pipeline
-    :type pipeline: Pipeline
+    :param analysis: The analysis
+    :type analysis: Analysis
     :return: The pipeline command to be executed
-    :rtype: list
+    :rtype: list[str]
     """
-
     pipeline_command = [
         'nextflow',
-        '-log', pipeline.parameters['log_path'],
+        '-log', analysis.log_path,
         'run',
-        pipeline.name,
-        '-r', pipeline.version,
+        analysis.pipeline.name,
+        '-r', analysis.pipeline.version,
         '-profile', 'conda',
         '--cache', config.conda_cache_dir,
-        '-work-dir', pipeline.parameters['work_dir'],
-        '-with-report', pipeline.parameters['report_path'],
-        '-with-trace', pipeline.parameters['trace_path'],
-        '-with-timeline', pipeline.parameters['timeline_path'],
+        '-work-dir', analysis.work_dir,
+        '-with-report', analysis.report_path,
+        '-with-trace', analysis.trace_path,
+        '-with-timeline', analysis.timeline_path,
     ]
-    pipeline.parameters.pop('log_path', None)
-    work_dir = pipeline.parameters.pop('work_dir', None)
-    pipeline.parameters.pop('report_path', None)
-    pipeline.parameters.pop('trace_path', None)
-    pipeline.parameters.pop('timeline_path', None)
 
-    for flag, value in pipeline.parameters.items():
+    for flag, value in analysis.parameters.items():
         if value is None:
             pipeline_command += ['--' + flag]
         else:
             pipeline_command += ['--' + flag, value]
 
-    pipeline.parameters['work_dir'] = work_dir
-    
-    return pipeline_command
+    return list(map(str, pipeline_command))
 
 
 def write_json_atomic(path: str, obj: object) -> None:
@@ -91,40 +83,35 @@ def _process_exists(pid: Optional[int]) -> bool:
     return True
 
 
-def get_analysis_status(outdir: str) -> str:
+def get_analysis_status(analysis: Analysis) -> AnalysisStatus:
     """
-    Determine the status of an analysis from its output directory.
+    Determine the status of an analysis from the files in its output directory.
 
-    :param outdir: The pipeline's output directory.
-    :type outdir: str
-    :return: One of:
-             'not_started': There is no output directory.
-             'complete': The pipeline completed.
-             'failed': The pipeline failed. The output directory must be deleted for it to be tried again.
-             'interrupted': The pipeline was started by this service, which was then stopped (eg. by a power failure).
-             'in_progress': The pipeline is being run by another process, or was started on another host.
-             'unknown': There is an output directory, but no record of its status.
-    :rtype: str
+    :param analysis: The analysis
+    :type analysis: Analysis
+    :return: Its status
+    :rtype: AnalysisStatus
     """
+    outdir = analysis.outdir
     if not os.path.exists(outdir):
-        return 'not_started'
+        return AnalysisStatus.not_started
     if os.path.exists(os.path.join(outdir, COMPLETE_FILENAME)):
-        return 'complete'
+        return AnalysisStatus.complete
     if os.path.exists(os.path.join(outdir, FAILED_FILENAME)):
-        return 'failed'
+        return AnalysisStatus.failed
 
     try:
         with open(os.path.join(outdir, IN_PROGRESS_FILENAME), 'r') as f:
             in_progress = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return 'unknown'
+        return AnalysisStatus.unknown
 
     # We only run one pipeline at a time, so if this process started it, it isn't running any more.
     service_running = in_progress['pid'] != os.getpid() and _process_exists(in_progress['pid'])
     if in_progress['hostname'] != socket.gethostname() or service_running or _process_exists(in_progress['nextflow_pid']):
-        return 'in_progress'
+        return AnalysisStatus.in_progress
 
-    return 'interrupted'
+    return AnalysisStatus.interrupted
 
 
 def _stop_pipeline(process: subprocess.Popen) -> None:
@@ -171,33 +158,31 @@ def _run_command(command: list[str], cwd: str, output_path: str, stop: threading
     return process.returncode
 
 
-def run_pipeline(config: Config, pipeline: Pipeline, run: Run, stop: threading.Event) -> str:
+def run_analysis(config: Config, analysis: Analysis, stop: threading.Event) -> AnalysisStatus:
     """
-    Run a pipeline. Its output directory must not exist yet.
+    Run an analysis that hasn't been started yet.
 
-    - If it completes, `analysis_complete.json` is written to the output directory.
+    - If the pipeline completes, `analysis_complete.json` is written to the output directory.
     - If it fails, `analysis_failed.json` is written instead. The output and work directories are
       kept for debugging, and it isn't tried again until the output directory is deleted.
-    - If a shutdown is requested, the pipeline is stopped. Its output and work directories
-      are deleted, so that it's run again after a restart.
-    - If it can't be started at all (eg. nextflow isn't installed), the directories are deleted and
-      an exception is raised, so that it's tried again on the next scan.
+    - If a shutdown is requested, the pipeline is stopped. The output and work directories
+      are deleted, so that the analysis is started again after a restart.
+    - If the pipeline can't be started at all (eg. nextflow isn't installed), the directories are deleted
+      and an exception is raised, so that it's tried again on the next scan.
 
     :param config: Application config.
     :type config: Config
-    :param pipeline: The pipeline
-    :type pipeline: Pipeline
-    :param run: The sequencing run
-    :type run: Run
+    :param analysis: The analysis
+    :type analysis: Analysis
     :param stop: Event that is set when a shutdown has been requested.
     :type stop: threading.Event
-    :return: One of: 'complete', 'failed', 'interrupted'
-    :rtype: str
+    :return: Its status: complete, failed or interrupted
+    :rtype: AnalysisStatus
     """
-    sequencing_run_id = run.sequencing_run_id
-    pipeline_command = list(map(str, build_pipeline_command(config, pipeline)))
-    outdir = str(pipeline.parameters['outdir'])
-    work_dir = str(pipeline.parameters['work_dir'])
+    sequencing_run_id = analysis.sequencing_run.sequencing_run_id
+    pipeline_command = build_pipeline_command(config, analysis)
+    outdir = str(analysis.outdir)
+    work_dir = str(analysis.work_dir)
     # Nextflow writes a description of what went wrong here, if it fails.
     nextflow_output_path = os.path.join(work_dir, 'nextflow_output.txt')
     in_progress_path = os.path.join(outdir, IN_PROGRESS_FILENAME)
@@ -242,7 +227,7 @@ def run_pipeline(config: Config, pipeline: Pipeline, run: Run, stop: threading.E
             "sequencing_run_id": sequencing_run_id,
             "pipeline_command": pipeline_command,
         })
-        return 'interrupted'
+        return AnalysisStatus.interrupted
 
     if returncode != 0:
         with open(nextflow_output_path, 'r', errors='replace') as f:
@@ -264,7 +249,7 @@ def run_pipeline(config: Config, pipeline: Pipeline, run: Run, stop: threading.E
             "analysis_work_dir": work_dir,
             "nextflow_output": nextflow_output,
         })
-        return 'failed'
+        return AnalysisStatus.failed
 
     analysis_tracking["timestamp_analysis_complete"] = datetime.datetime.now().isoformat()
     write_json_atomic(os.path.join(outdir, COMPLETE_FILENAME), analysis_tracking)
@@ -275,20 +260,26 @@ def run_pipeline(config: Config, pipeline: Pipeline, run: Run, stop: threading.E
         "pipeline_command": pipeline_command,
     })
 
-    return 'complete'
+    return AnalysisStatus.complete
 
 
-def clean_up_interrupted_analysis(outdir: str) -> None:
+def clean_up_interrupted_analysis(analysis: Analysis) -> None:
     """
-    Delete the output and work directories of an analysis with status 'interrupted'.
+    Delete the output directory of an interrupted analysis, and the work directory of the attempt that was interrupted.
 
-    :param outdir: The pipeline's output directory.
-    :type outdir: str
+    :param analysis: An analysis with status `interrupted`.
+    :type analysis: Analysis
     :return: None
     :rtype: None
     """
-    with open(os.path.join(outdir, IN_PROGRESS_FILENAME), 'r') as f:
+    # Each attempt has its own work directory, so this isn't the same as `analysis.work_dir`.
+    with open(os.path.join(analysis.outdir, IN_PROGRESS_FILENAME), 'r') as f:
         work_dir = json.load(f)['work_dir']
-    logging.warning({"event_type": "interrupted_analysis_deleted", "analysis_output_dir": outdir, "analysis_work_dir": work_dir})
+    logging.warning({
+        "event_type": "interrupted_analysis_deleted",
+        "sequencing_run_id": analysis.sequencing_run.sequencing_run_id,
+        "analysis_output_dir": analysis.outdir,
+        "analysis_work_dir": work_dir,
+    })
     shutil.rmtree(work_dir, ignore_errors=True)
-    shutil.rmtree(outdir)
+    shutil.rmtree(analysis.outdir)
