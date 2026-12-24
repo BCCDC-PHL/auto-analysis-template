@@ -1,6 +1,5 @@
 import gzip
 import io
-import json
 import logging
 
 
@@ -31,7 +30,7 @@ def get_first_n_reads(fastq_path, num_reads):
             break
 
     f.close()
-    logging.debug(json.dumps({"event_name": "sampled_reads_for_length_estimation", "fastq_path": fastq_path, "num_reads": len(reads)}))
+    logging.debug({"event_type": "sampled_reads_for_length_estimation", "fastq_path": fastq_path, "num_reads": len(reads)})
 
     return reads
 
@@ -53,10 +52,10 @@ def estimate_read_length(reads):
         estimated_read_len = 150
     elif avg_read_len > 152 and avg_read_len < 202:
         estimated_read_len = 200
-    elif avg_read_len > 152 and avg_read_len < 202:
+    elif avg_read_len > 202 and avg_read_len < 252:
         estimated_read_len = 250
 
-    logging.debug(json.dumps({"event_name": "estimated_read_length", "num_reads": num_reads, "mean_read_length": avg_read_len, "rounded_estimated_read_length": estimated_read_len}))
+    logging.debug({"event_type": "estimated_read_length", "num_reads": num_reads, "mean_read_length": avg_read_len, "rounded_estimated_read_length": estimated_read_len})
 
     return estimated_read_len
         

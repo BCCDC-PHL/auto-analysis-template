@@ -1,7 +1,6 @@
 import csv
 import datetime
 import glob
-import json
 import logging
 import os
 import shutil
@@ -47,7 +46,7 @@ def check_analysis_dependencies_complete(config, pipeline: dict[str, object], ru
         }
         dependency_infos.append(dependency_info)
     dependencies_complete = [dep['analysis_complete'] for dep in dependency_infos]
-    logging.info(json.dumps({"event_type": "checked_analysis_dependencies", "all_analysis_dependencies_complete": all(dependencies_complete), "analysis_dependencies": dependency_infos}))
+    logging.info({"event_type": "checked_analysis_dependencies", "all_analysis_dependencies_complete": all(dependencies_complete), "analysis_dependencies": dependency_infos})
     if all(dependencies_complete):
         all_dependencies_complete = True
 
@@ -139,7 +138,7 @@ def prepare_analysis(config, pipeline, run):
     pipeline_output_dirname = '-'.join([pipeline_short_name, pipeline_minor_version, 'output'])
 
     base_analysis_work_dir = config['analysis_work_dir']
-    analysis_timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S')
+    analysis_timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')
     work_dir = os.path.abspath(os.path.join(base_analysis_work_dir, 'work-' + sequencing_run_id + '_' + pipeline_short_name + '_' + analysis_timestamp))
     pipeline['parameters']['work_dir'] = work_dir
 
@@ -160,19 +159,14 @@ def prepare_analysis(config, pipeline, run):
     log_path = os.path.abspath(os.path.join(pipeline_output_dir, sequencing_run_id + '_' + pipeline_short_name + '_nextflow.log'))
     pipeline['parameters']['log_path'] = log_path
 
-    analysis_dependencies_complete = check_analysis_dependencies_complete(pipeline, run, run_analysis_outdir)
-    if not analysis_dependencies_complete:
-        logging.info(json.dumps({"event_type": "analysis_dependencies_incomplete", "pipeline_name": pipeline_name, "sequencing_run_id": sequencing_run_id}))
-        return None
-
     if pipeline_name == 'BCCDC-PHL/pipeline-1':
         return pre_analysis_pipeline_1(config, pipeline, run)
     elif pipeline_name == 'BCCDC-PHL/pipeline-2':
         return pre_analysis_pipeline_2(config, pipeline, run)
     else:
-        logging.error(json.dumps({
+        logging.error({
             "event_type": "pipeline_not_supported",
             "pipeline_name": pipeline_name,
             "sequencing_run_id": sequencing_run_id
-        }))
+        })
         return None
