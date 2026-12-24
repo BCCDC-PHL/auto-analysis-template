@@ -1,0 +1,17 @@
+# systemd user service. See "Running as a service" in the README.
+# Replace 'auto-analysis' with the name of your tool throughout, and rename this file to match.
+[Unit]
+Description=Automated analysis of sequence data
+
+[Service]
+ExecStart=%h/bin/start-auto-analysis
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=60
+# Only signal the tool itself when stopping, so that it can stop nextflow cleanly.
+KillMode=mixed
+# Must be longer than PIPELINE_STOP_TIMEOUT_SECONDS in analysis.py, with time to delete partial outputs.
+TimeoutStopSec=600
+
+[Install]
+WantedBy=default.target

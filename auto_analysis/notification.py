@@ -18,6 +18,9 @@ from importlib.resources import files
 import auto_analysis.parsers as parsers
 from auto_analysis.config import load_config
 
+# Without a timeout, an unresponsive server would block all analyses.
+REQUEST_TIMEOUT_SECONDS = 30
+
 
 def _get_access_token(email_config: dict):
     """
@@ -43,18 +46,18 @@ def _get_access_token(email_config: dict):
         "client_id": client_id,
         "grant_type": "client_credentials",
     }
-    response = requests.post(auth_url, data=data, headers=headers, auth=auth)
+    response = requests.post(auth_url, data=data, headers=headers, auth=auth, timeout=REQUEST_TIMEOUT_SECONDS)
     response_json = {}
     if response.status_code == 200:
         response_json = response.json()
         timestamp = datetime.datetime.now().isoformat()
         response_json['timestamp_token_received'] = timestamp
     else:
-        logging.error(json.dumps({
+        logging.error({
             'event_type': 'email_authentication_failed',
             'status_code': response.status_code,
             'message': response.text
-        }))
+        })
         return None
 
     access_token = response_json['access_token']
@@ -137,7 +140,13 @@ def send_notification_email(analysis_dir: Path, notification_config: dict):
         "Authorization": "Bearer " + access_token,
     }
 
-    response = requests.post(email_url, data=json.dumps(email_body), headers=headers)
+    response = requests.post(email_url, data=json.dumps(email_body), headers=headers, timeout=REQUEST_TIMEOUT_SECONDS)
+    if not response.ok:
+        logging.error({
+            'event_type': 'send_notification_email_failed',
+            'status_code': response.status_code,
+            'message': response.text
+        })
 
     return None
 

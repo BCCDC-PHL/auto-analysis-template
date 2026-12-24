@@ -1,0 +1,12 @@
+#!/usr/bin/bash
+
+source "$HOME/.bashrc"
+
+eval "$(conda shell.bash hook)"
+
+conda activate auto-analysis
+
+# `exec` replaces this script with the tool, so that systemd's stop signal reaches it.
+exec auto-analysis \
+    --config "$HOME/.config/auto-analysis/config.json" \
+    --log-file "$HOME/.local/state/auto-analysis/logs/auto-analysis.log.jsonl"

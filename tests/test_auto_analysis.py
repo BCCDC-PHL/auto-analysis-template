@@ -1,0 +1,340 @@
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from unittest import mock
+
+import auto_analysis.__main__ as main
+import auto_analysis.analysis as analysis
+import auto_analysis.config
+import auto_analysis.core as core
+import auto_analysis.fastq as fastq
+
+RUN_1 = '240101_M00123_0001_000000000-ABCDE'
+RUN_2 = '240102_M00123_0002_000000000-ABCDE'
+
+# Records each time it's called, then does whatever the 'nextflow_script' file says.
+FAKE_NEXTFLOW = '''#!/bin/bash
+echo "$@" >> "$FAKE_NEXTFLOW_DIR/calls.txt"
+echo "nextflow output"
+source "$FAKE_NEXTFLOW_DIR/nextflow_script"
+'''
+
+
+class AutoAnalysisTestCase(unittest.TestCase):
+    """
+    Sets up a fake nextflow, and a config with one pipeline, in a temporary directory.
+    """
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.config = {
+            'fastq_by_run_dir': os.path.join(self.dir, 'fastq'),
+            'analysis_output_dir': os.path.join(self.dir, 'output'),
+            'analysis_work_dir': os.path.join(self.dir, 'work'),
+            'conda_cache_dir': os.path.join(self.dir, 'conda'),
+            'pipelines': [self.pipeline('pipeline-1')],
+        }
+        self.write_config()
+
+        os.makedirs(os.path.join(self.dir, 'bin'))
+        nextflow = self.write('bin/nextflow', FAKE_NEXTFLOW)
+        os.chmod(nextflow, 0o755)
+        self.nextflow('exit 0')
+
+        env = mock.patch.dict(os.environ, {
+            'PATH': os.path.join(self.dir, 'bin') + ':/usr/bin:/bin',
+            'FAKE_NEXTFLOW_DIR': self.dir,
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+        poll_interval = mock.patch.object(analysis, 'POLL_INTERVAL_SECONDS', 0.02)
+        poll_interval.start()
+        self.addCleanup(poll_interval.stop)
+
+        email = mock.patch.object(core, 'send_notification_email')
+        self.send_notification_email = email.start()
+        self.addCleanup(email.stop)
+
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def pipeline(self, name, dependencies=None):
+        return {'name': f'BCCDC-PHL/{name}', 'version': 'v0.1.0', 'dependencies': dependencies, 'parameters': {}}
+
+    def write(self, path, text):
+        path = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write(text)
+        return path
+
+    def write_config(self):
+        self.config_path = self.write('config.json', json.dumps(self.config))
+
+    def nextflow(self, script):
+        self.write('nextflow_script', script)
+
+    def num_calls(self):
+        try:
+            with open(os.path.join(self.dir, 'calls.txt')) as f:
+                return len(f.readlines())
+        except FileNotFoundError:
+            return 0
+
+    def add_run(self, run_id):
+        self.write(f'fastq/{run_id}/symlinks_complete.json', '{}')
+
+    def outdir(self, run_id=RUN_1, pipeline='pipeline-1'):
+        return os.path.join(self.config['analysis_output_dir'], run_id, f'{pipeline}-v0.1-output')
+
+    def work_dirs(self):
+        try:
+            return os.listdir(self.config['analysis_work_dir'])
+        except FileNotFoundError:
+            return []
+
+    def scan(self, stop=None):
+        main.run_scan(self.config_path, auto_analysis.config.load_config(self.config_path), stop or threading.Event())
+
+    def read_status_file(self, filename, **kwargs):
+        with open(os.path.join(self.outdir(**kwargs), filename)) as f:
+            return json.load(f)
+
+
+class TestAnalyzeRun(AutoAnalysisTestCase):
+    def test_successful_pipeline(self):
+        self.add_run(RUN_1)
+        self.scan()
+        self.assertEqual(['analysis_complete.json'], os.listdir(self.outdir()))
+        self.assertEqual([], self.work_dirs())
+        self.scan()
+        self.assertEqual(1, self.num_calls())
+
+    def test_failed_pipeline_is_kept_and_flagged(self):
+        self.add_run(RUN_1)
+        self.add_run(RUN_2)
+        self.nextflow('exit 3')
+        self.scan()
+        self.assertEqual(2, self.num_calls())
+        failed = self.read_status_file('analysis_failed.json')
+        self.assertEqual(3, failed['exit_status'])
+        self.assertEqual('nextflow output\n', failed['nextflow_output'])
+        self.assertTrue(os.path.exists(failed['work_dir']))
+
+        # It's only tried again once the output directory has been deleted.
+        self.nextflow('exit 0')
+        self.scan()
+        self.assertEqual(2, self.num_calls())
+        os.remove(os.path.join(self.outdir(), 'analysis_failed.json'))
+        os.rmdir(self.outdir())
+        self.scan()
+        self.assertEqual(3, self.num_calls())
+        self.assertEqual('complete', analysis.get_analysis_status(self.outdir()))
+        # The failed analysis's work directory isn't mistaken for the new one's.
+        self.assertTrue(os.path.exists(failed['work_dir']))
+
+    def test_existing_directories_are_not_deleted(self):
+        run = {'sequencing_run_id': RUN_1}
+        for existing in ['work', 'out']:
+            with self.subTest(existing=existing):
+                path = self.write(f'{existing}-dir/keep.txt', '')
+                pipeline = self.pipeline('pipeline-1')
+                for key, name in [('work_dir', 'work'), ('outdir', 'out')]:
+                    pipeline['parameters'][key] = os.path.join(self.dir, name + '-dir' if name == existing else 'new-' + name)
+                for key in ['log_path', 'report_path', 'trace_path', 'timeline_path']:
+                    pipeline['parameters'][key] = 'x'
+                with self.assertRaises(FileExistsError):
+                    analysis.run_pipeline(self.config, pipeline, run, threading.Event())
+                self.assertTrue(os.path.exists(path))
+        self.assertEqual(0, self.num_calls())
+
+    def test_nextflow_cannot_be_started(self):
+        self.add_run(RUN_1)
+        nextflow = os.path.join(self.dir, 'bin', 'nextflow')
+        os.chmod(nextflow, 0o644)
+        self.scan()
+        self.assertFalse(os.path.exists(self.outdir()))
+        os.chmod(nextflow, 0o755)
+        self.scan()
+        self.assertEqual('complete', analysis.get_analysis_status(self.outdir()))
+
+    def test_dependencies(self):
+        dependency = {'pipeline_name': 'BCCDC-PHL/pipeline-1', 'pipeline_version': 'v0.1.0'}
+        self.config['pipelines'].append(self.pipeline('pipeline-2', [dependency]))
+        self.write_config()
+        self.add_run(RUN_1)
+        self.nextflow('exit 1')
+        self.scan()
+        self.assertEqual(1, self.num_calls())
+        self.assertFalse(os.path.exists(self.outdir(pipeline='pipeline-2')))
+
+        os.remove(os.path.join(self.outdir(), 'analysis_failed.json'))
+        os.rmdir(self.outdir())
+        self.nextflow('exit 0')
+        self.scan()
+        self.assertEqual('complete', analysis.get_analysis_status(self.outdir(pipeline='pipeline-2')))
+
+    def test_failure_in_one_run_does_not_stop_the_scan(self):
+        self.add_run(RUN_1)
+        self.add_run(RUN_2)
+        analyze_run = core.analyze_run
+
+        def fail_first(config, run, stop):
+            if run['sequencing_run_id'] == RUN_1:
+                raise ValueError
+            analyze_run(config, run, stop)
+
+        with mock.patch.object(core, 'analyze_run', fail_first):
+            self.scan()
+        self.assertEqual('complete', analysis.get_analysis_status(self.outdir(RUN_2)))
+
+
+class TestNotification(AutoAnalysisTestCase):
+    def test_sent_once_when_enabled(self):
+        self.config['notification'] = {'send_notification_emails': True}
+        self.write_config()
+        self.add_run(RUN_1)
+        self.send_notification_email.side_effect = ValueError
+        self.scan()
+        self.scan()
+        self.assertEqual(1, self.send_notification_email.call_count)
+
+    def test_not_sent_when_disabled_or_failed(self):
+        self.add_run(RUN_1)
+        self.scan()
+        self.config['notification'] = {'send_notification_emails': True}
+        self.write_config()
+        self.add_run(RUN_2)
+        self.nextflow('exit 1')
+        self.scan()
+        self.send_notification_email.assert_not_called()
+
+
+class TestInterruptedAnalysis(AutoAnalysisTestCase):
+    def add_in_progress(self, **kwargs):
+        # A process that has exited, so its ID isn't in use.
+        process = subprocess.Popen(['true'])
+        process.wait()
+        work_dir = os.path.dirname(self.write('work/work-1/file', ''))
+        in_progress = {'hostname': socket.gethostname(), 'pid': process.pid, 'nextflow_pid': None, 'work_dir': work_dir, **kwargs}
+        self.write(os.path.join(self.outdir(), 'analysis_in_progress.json'), json.dumps(in_progress))
+
+    def test_interrupted_analysis_is_started_again(self):
+        self.add_run(RUN_1)
+        self.add_in_progress()
+        self.scan()
+        self.assertEqual(['analysis_complete.json'], os.listdir(self.outdir()))
+        self.assertEqual([], self.work_dirs())
+
+    def test_analysis_that_may_be_running_is_left_alone(self):
+        self.add_run(RUN_1)
+        for in_progress in [{'pid': os.getppid()}, {'nextflow_pid': os.getppid()}, {'hostname': 'other'}]:
+            with self.subTest(in_progress=in_progress):
+                self.add_in_progress(**in_progress)
+                self.scan()
+                self.assertEqual(0, self.num_calls())
+                self.assertEqual(['work-1'], self.work_dirs())
+
+    def test_output_with_unknown_status_is_left_alone(self):
+        self.add_run(RUN_1)
+        self.write(os.path.join(self.outdir(), 'results.csv'), '')
+        self.scan()
+        self.assertEqual(0, self.num_calls())
+        self.assertEqual(['results.csv'], os.listdir(self.outdir()))
+
+
+class TestService(AutoAnalysisTestCase):
+    def start(self, *args):
+        process = subprocess.Popen(
+            [sys.executable, '-m', 'auto_analysis', '--config', self.config_path, *args],
+            stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def wait_for_file(self, name):
+        for _ in range(500):
+            if os.path.exists(os.path.join(self.dir, name)):
+                return
+            time.sleep(0.02)
+        self.fail(f'{name} not found')
+
+    def events(self, process):
+        return [json.loads(line)['message']['event_type'] for line in process.stderr]
+
+    def test_pipeline_is_stopped_cleanly_and_redone(self):
+        self.add_run(RUN_1)
+        self.add_run(RUN_2)
+        self.nextflow('trap "touch $FAKE_NEXTFLOW_DIR/stopped; exit 143" TERM; touch $FAKE_NEXTFLOW_DIR/running; while true; do sleep 0.1; done')
+        process = self.start()
+        self.wait_for_file('running')
+        process.send_signal(signal.SIGTERM)
+        events = self.events(process)
+        self.assertEqual(0, process.wait(timeout=30))
+        self.assertIn('analysis_interrupted', events)
+        self.assertEqual(['scan_interrupted', 'shutdown_complete'], events[-2:])
+        self.assertTrue(os.path.exists(os.path.join(self.dir, 'stopped')))
+        self.assertEqual(1, self.num_calls())
+        self.assertFalse(os.path.exists(self.outdir(RUN_1)) or os.path.exists(self.outdir(RUN_2)))
+        self.assertEqual([], self.work_dirs())
+
+        self.nextflow('exit 0')
+        self.scan()
+        self.assertEqual('complete', analysis.get_analysis_status(self.outdir(RUN_1)))
+
+    def test_second_signal_kills_the_pipeline(self):
+        self.add_run(RUN_1)
+        self.nextflow('trap "touch $FAKE_NEXTFLOW_DIR/ignored" TERM; echo $$ > $FAKE_NEXTFLOW_DIR/pid; touch $FAKE_NEXTFLOW_DIR/running; while true; do sleep 0.1; done')
+        process = self.start()
+        self.wait_for_file('running')
+        process.send_signal(signal.SIGTERM)
+        self.wait_for_file('ignored')
+        process.send_signal(signal.SIGTERM)
+        self.events(process)
+        self.assertEqual(130, process.wait(timeout=30))
+        with open(os.path.join(self.dir, 'pid')) as f:
+            self.assertFalse(analysis._process_exists(int(f.read())))
+        self.assertFalse(os.path.exists(self.outdir()))
+
+    def test_scan_failed(self):
+        process = self.start('--once')
+        self.assertEqual('scan_failed', self.events(process)[-1])
+        self.assertEqual(1, process.wait(timeout=30))
+
+    def test_invalid_config_at_startup(self):
+        del self.config['pipelines']
+        self.write_config()
+        process = self.start()
+        self.assertEqual(['load_config_failed'], self.events(process))
+        self.assertEqual(1, process.wait(timeout=30))
+
+    def test_log_file(self):
+        self.add_run(RUN_1)
+        log_file = os.path.join(self.dir, 'logs', 'x.jsonl')
+        process = self.start('--once', '--log-file', log_file)
+        self.assertEqual([], self.events(process))
+        with open(log_file) as f:
+            events = [json.loads(line)['message']['event_type'] for line in f]
+        self.assertIn('analysis_complete', events)
+
+
+class TestFastq(unittest.TestCase):
+    def test_estimate_read_length(self):
+        for length, expected in [(76, 100), (149, 150), (190, 200), (250, 250)]:
+            self.assertEqual(expected, fastq.estimate_read_length([{'seq': 'A' * length}]))
+
+
+if __name__ == '__main__':
+    unittest.main()
