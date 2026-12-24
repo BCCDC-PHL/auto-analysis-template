@@ -18,6 +18,9 @@ import auto_analysis.config
 import auto_analysis.core as core
 import auto_analysis.fastq as fastq
 
+from auto_analysis.instrument import determine_instrument_type
+from auto_analysis.model import Config, InstrumentType, Pipeline, Run
+
 RUN_1 = '240101_M00123_0001_000000000-ABCDE'
 RUN_2 = '240102_M00123_0002_000000000-ABCDE'
 
@@ -145,17 +148,18 @@ class TestAnalyzeRun(AutoAnalysisTestCase):
         self.assertTrue(os.path.exists(failed['work_dir']))
 
     def test_existing_directories_are_not_deleted(self):
-        run = {'sequencing_run_id': RUN_1}
+        run = Run(RUN_1, self.dir, InstrumentType.miseq)
+        config = Config.from_dict(self.config)
         for existing in ['work', 'out']:
             with self.subTest(existing=existing):
                 path = self.write(f'{existing}-dir/keep.txt', '')
-                pipeline = self.pipeline('pipeline-1')
+                pipeline = Pipeline(**self.pipeline('pipeline-1'))
                 for key, name in [('work_dir', 'work'), ('outdir', 'out')]:
-                    pipeline['parameters'][key] = os.path.join(self.dir, name + '-dir' if name == existing else 'new-' + name)
+                    pipeline.parameters[key] = os.path.join(self.dir, name + '-dir' if name == existing else 'new-' + name)
                 for key in ['log_path', 'report_path', 'trace_path', 'timeline_path']:
-                    pipeline['parameters'][key] = 'x'
+                    pipeline.parameters[key] = 'x'
                 with self.assertRaises(FileExistsError):
-                    analysis.run_pipeline(self.config, pipeline, run, threading.Event())
+                    analysis.run_pipeline(config, pipeline, run, threading.Event())
                 self.assertTrue(os.path.exists(path))
         self.assertEqual(0, self.num_calls())
 
@@ -191,7 +195,7 @@ class TestAnalyzeRun(AutoAnalysisTestCase):
         analyze_run = core.analyze_run
 
         def fail_first(config, run, stop):
-            if run['sequencing_run_id'] == RUN_1:
+            if run.sequencing_run_id == RUN_1:
                 raise ValueError
             analyze_run(config, run, stop)
 
@@ -328,6 +332,59 @@ class TestService(AutoAnalysisTestCase):
         with open(log_file) as f:
             events = [json.loads(line)['message']['event_type'] for line in f]
         self.assertIn('analysis_complete', events)
+
+
+class TestConfig(AutoAnalysisTestCase):
+    def test_config_template(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config_template.json')
+        config = auto_analysis.config.load_config(path)
+        self.assertEqual('routine-assembly-v0.4-output', config.pipelines[1].output_dirname)
+        self.assertEqual('basic-sequence-qc-v0.3-output', config.pipelines[1].dependencies[0].output_dirname)
+        self.assertEqual([], config.pipelines[0].dependencies)
+
+    def test_notification_system_config(self):
+        self.config['notification'] = {'system_config_file': self.write('n.json', '{"client_id": "x"}')}
+        self.write_config()
+        self.assertEqual('x', auto_analysis.config.load_config(self.config_path).notification['client_id'])
+
+    def test_invalid_values(self):
+        for key, value in [('fastq_by_run_dir', ''), ('pipelines', []), ('pipelines', [self.pipeline('a/b')]),
+                           ('scan_interval_seconds', 0), ('scan_interval_seconds', 'nan'), ('scan_interval_seconds', 1e12)]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                Config.from_dict({**self.config, key: value})
+
+    def test_invalid_config_is_ignored_on_reload(self):
+        config = auto_analysis.config.load_config(self.config_path)
+        self.write('config.json', '{}')
+        self.assertIs(config, main.reload_config(self.config_path, config))
+
+
+class TestInstrument(AutoAnalysisTestCase):
+    # In date order
+    RUNS = [
+        ('240101_M00123_0001_000000000-ABCDE', 'miseq', 'illumina'),
+        ('20240201_SH00123_0001_ASC2139476-SC3', 'i100', 'illumina'),
+        ('240301_VH00123_1_AAAAAAAAA', 'nextseq', 'illumina'),
+        ('20240401_1200_X1_FAX12345_abcdef12', 'gridion', 'nanopore'),
+        ('20240501_1200_P2S_00123-1_PAX12345_abcdef12', 'promethion', 'nanopore'),
+    ]
+
+    def test_determine_instrument_type(self):
+        for run_id, instrument_type, platform in self.RUNS:
+            self.assertEqual(instrument_type, determine_instrument_type(run_id))
+            self.assertEqual(platform, determine_instrument_type(run_id).platform)
+            self.assertIsNone(determine_instrument_type(run_id + '_old'))
+
+    def test_runs_are_found_in_date_order(self):
+        for run_id, _, _ in self.RUNS:
+            self.add_run(run_id)
+        self.add_run('not-a-run')
+        os.makedirs(os.path.join(self.dir, 'fastq', '240601_M00123_0001_000000000-ABCDE'))
+        run_ids = [run_id for run_id, _, _ in self.RUNS]
+        for reverse in [False, True]:
+            config = Config.from_dict({**self.config, 'analyze_runs_in_reverse_order': reverse})
+            found = [run.sequencing_run_id for run in core.scan(config) if run is not None]
+            self.assertEqual(run_ids[::-1] if reverse else run_ids, found)
 
 
 class TestFastq(unittest.TestCase):

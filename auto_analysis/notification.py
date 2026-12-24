@@ -154,7 +154,7 @@ def send_notification_email(analysis_dir: Path, notification_config: dict):
 
 def main(args):
     config = load_config(args.config)
-    send_notification_email(args.analysis_outdir, config['notification'])
+    send_notification_email(args.analysis_outdir, config.notification)
     
 
 if __name__ == '__main__':

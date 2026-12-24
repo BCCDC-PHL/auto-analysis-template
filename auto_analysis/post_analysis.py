@@ -1,37 +1,31 @@
-import csv
-import datetime
-import glob
+import dataclasses
 import logging
-import os
 import shutil
 
-from . import parsers
+from auto_analysis.model import Config, Pipeline, Run
 
 
-def post_analysis_pipeline_1(config, pipeline, run):
+def post_analysis_pipeline_1(config: Config, pipeline: Pipeline, run: Run) -> None:
     """
     Perform post-analysis tasks for the first pipeline.
 
-    :param config: The config dictionary
-    :type config: dict
-    :param pipeline: The pipeline dictionary
-    :type pipeline: dict
-    :param run: The run dictionary
-    :type run: dict
+    :param config: Application config.
+    :type config: Config
+    :param pipeline: The pipeline
+    :type pipeline: Pipeline
+    :param run: The sequencing run
+    :type run: Run
     :return: None
     :rtype: None
     """
     logging.info({
         "event_type": "post_analysis_started",
-        "sequencing_run_id": run['sequencing_run_id'],
-        "pipeline": pipeline,
-        "run": run,
+        "sequencing_run_id": run.sequencing_run_id,
+        "pipeline": dataclasses.asdict(pipeline),
+        "run": dataclasses.asdict(run),
     })
-    sequencing_run_id = run['sequencing_run_id']
-    analysis_run_output_dir = os.path.join(config['analysis_output_dir'], sequencing_run_id)
-    pipeline_short_name = pipeline['name'].split('/')[1]
-    pipeline_minor_version = ''.join(pipeline['version'].rsplit('.', 1)[0])
-    analysis_pipeline_output_dir = pipeline.get('parameters', {}).get('outdir', None)
+    sequencing_run_id = run.sequencing_run_id
+    analysis_pipeline_output_dir = pipeline.parameters['outdir']
     logging.debug({
         "event_type": "analysis_pipeline_output_dir",
         "sequencing_run_id": sequencing_run_id,
@@ -44,31 +38,27 @@ def post_analysis_pipeline_1(config, pipeline, run):
     return None
 
 
-def post_analysis_pipeline_2(config, pipeline, run):
+def post_analysis_pipeline_2(config: Config, pipeline: Pipeline, run: Run) -> None:
     """
-    Perform post-analysis tasks for the basic-nanopore-qc pipeline.
+    Perform post-analysis tasks for the second pipeline.
 
-    :param config: The config dictionary
-    :type config: dict
-    :param pipeline: The pipeline dictionary
-    :type pipeline: dict
-    :param run: The run dictionary
-    :type run: dict
+    :param config: Application config.
+    :type config: Config
+    :param pipeline: The pipeline
+    :type pipeline: Pipeline
+    :param run: The sequencing run
+    :type run: Run
     :return: None
     :rtype: None
     """
     logging.info({
         "event_type": "post_analysis_started",
-        "sequencing_run_id": run['sequencing_run_id'],
-        "pipeline": pipeline,
-        "run": run,
+        "sequencing_run_id": run.sequencing_run_id,
+        "pipeline": dataclasses.asdict(pipeline),
+        "run": dataclasses.asdict(run),
     })
-    sequencing_run_id = run['sequencing_run_id']
-    analysis_run_output_dir = os.path.join(config['analysis_output_dir'], sequencing_run_id)
-
-    pipeline_short_name = pipeline['name'].split('/')[1]
-    pipeline_minor_version = ''.join(pipeline['version'].rsplit('.', 1)[0])
-    analysis_pipeline_output_dir = pipeline.get('parameters', {}).get('outdir', None)
+    sequencing_run_id = run.sequencing_run_id
+    analysis_pipeline_output_dir = pipeline.parameters['outdir']
     logging.debug({
         "event_type": "analysis_pipeline_output_dir",
         "sequencing_run_id": sequencing_run_id,
@@ -78,22 +68,22 @@ def post_analysis_pipeline_2(config, pipeline, run):
     return None
 
 
-def post_analysis(config, pipeline, run):
+def post_analysis(config: Config, pipeline: Pipeline, run: Run) -> None:
     """
     Perform post-analysis tasks for a pipeline that has completed successfully.
 
-    :param config: The config dictionary
-    :type config: dict
-    :param pipeline: The pipeline dictionary
-    :type pipeline: dict
-    :param run: The run dictionary
-    :type run: dict
+    :param config: Application config.
+    :type config: Config
+    :param pipeline: The pipeline
+    :type pipeline: Pipeline
+    :param run: The sequencing run
+    :type run: Run
     :return: None
     """
-    pipeline_name = pipeline['name']
-    delete_pipeline_work_dir = pipeline.get('delete_work_dir', True)
-    sequencing_run_id = run['sequencing_run_id']
-    work_dir = pipeline['parameters']['work_dir']
+    pipeline_name = pipeline.name
+    delete_pipeline_work_dir = pipeline.delete_work_dir
+    sequencing_run_id = run.sequencing_run_id
+    work_dir = pipeline.parameters['work_dir']
 
     if delete_pipeline_work_dir:
         try:
