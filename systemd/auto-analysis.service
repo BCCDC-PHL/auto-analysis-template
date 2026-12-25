@@ -2,6 +2,11 @@
 # Replace 'auto-analysis' with the name of your tool throughout, and rename this file to match.
 [Unit]
 Description=Automated analysis of sequence data
+# Give up if it's started 5 times within an hour, instead of restarting forever.
+# The interval has to be much longer than 5 x RestartSec. systemd's default is
+# 10 seconds, so with RestartSec=60 the limit would never be reached.
+StartLimitIntervalSec=3600
+StartLimitBurst=5
 
 [Service]
 ExecStart=%h/bin/start-auto-analysis
