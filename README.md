@@ -152,6 +152,16 @@ systemctl --user restart auto-<YOUR_PROJECT>
 
 For the service to run while the user isn't logged in, lingering must be enabled for the user (`loginctl enable-linger`).
 
+If the service exits with an error, it's restarted after a minute. If it's started 5 times within an hour, systemd gives up, and it stays in the `failed` state.
+Once you've fixed the problem, start it again:
+
+```
+systemctl --user reset-failed auto-<YOUR_PROJECT>
+systemctl --user start auto-<YOUR_PROJECT>
+```
+
+Starting or restarting the service yourself counts towards the limit too. If systemd refuses to start it, use `reset-failed`.
+
 8. Edit the codebase to suit the needs of your project.
 
 The code distinguishes between these entities, which are defined in `model.py`:
