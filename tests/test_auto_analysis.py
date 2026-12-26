@@ -425,6 +425,7 @@ class TestInstrument(AutoAnalysisTestCase):
         ('240301_VH00123_1_AAAAAAAAA', 'nextseq', 'illumina'),
         ('20240401_1200_X1_FAX12345_abcdef12', 'gridion', 'nanopore'),
         ('20240501_1200_P2S_00123-1_PAX12345_abcdef12', 'promethion', 'nanopore'),
+        ('20240601_1200_P2S_00123-A_PAX12345_abcdef12', 'promethion', 'nanopore'),
     ]
 
     def test_determine_instrument_type(self):
